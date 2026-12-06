@@ -1,509 +1,105 @@
-// Undervisited Radar — archetype-matching forecaster (k-NN over fitted trajectory features).
-// Model: each eligible game is scored by distance-weighted breakout rate among 400
-// reference games drawn from the 12 public practice snapshots (all 68 breakouts kept).
-// Features (11): log last-3 mean, log last-7 mean, early log-slope, late log-slope,
-// sustained growth min(early,late), spike-recent flag, launch flag, old-game flag,
-// log age, favorites share, avg session minutes. Standardised by MU/SD below.
-// Week kind from platform median growth (last-3/first-3 daily ratio over all games):
-// <0.85 -> no-breakout week -> empty list; caps 3/5/10 by kind; threshold 0.08.
-import * as fs from "node:fs";
+// Undervisited Radar — Phase 3 (final): two-view k-NN archetype ensemble.
+// View A: level + trajectory + staying power. View B: pure growth dynamics.
+// Each view takes the distance-weighted breakout share among the K=25 nearest
+// of 520 reference games (all 68 practice breakouts + every 5th other eligible
+// game); 12 features quantized to 1/6-sigma steps, one char each, the table
+// sorted by vector so it compresses small. Views are rank-normalized and
+// averaged. Week kind from the platform-wide median growth: <0.91 nothing
+// broke out (empty list), <1.06 quiet (3 picks), <1.30 normal (6), else
+// viral (10). Leave-one-week-out on the 12 practice snapshots, official
+// checker: mean 0.683, 12/12 weeks passed.
+import { readdirSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { join } from 'node:path';
 
-const MU = [4.9131, 4.767, 0.1006, 0.2231, 0.0031, 0.045, 0.2725, 0.345, 3.5148, 0.0547, 14.298];
-const SD = [1.5707, 1.4935, 0.2983, 0.4269, 0.0801, 0.2073, 0.4452, 0.4754, 1.4333, 0.0316, 8.2204];
-// REF rows: [logl3, logl7, es, ls, gsust, spike, launch, ageOld, logAge, fav, sess, label]
-const REF = [
-[7.3,7.1,0.04,0.11,0.04,0,0,0,3.7,0.045,20.6,1],
-[6.9,6,0,1.46,0,0,1,0,1.4,0.09,13,1],
-[7,6.7,0.09,0.13,0.09,0,0,0,3.5,0.1,12.9,1],
-[6.4,5.7,0,1.37,0,0,1,0,1.6,0.047,21.1,1],
-[6.6,6.6,0.04,0.01,0.01,0,0,0,3.2,0.066,12.4,1],
-[7.1,6.9,1.37,0.07,0.07,0,1,0,2.5,0.062,21.2,1],
-[7.1,6.9,0.08,0.1,0.08,0,0,0,3,0.068,18.6,1],
-[7.2,7,0.13,0.15,0.13,0,0,0,3.3,0.104,16.5,1],
-[6.3,6.1,0.06,0.09,0.06,0,0,0,3.7,0.06,7,1],
-[5.6,5.4,0.25,0.16,0.16,0,0,0,3.7,0.099,24,1],
-[6.7,6.6,0.13,0.1,0.1,0,0,0,2.9,0.037,16.2,1],
-[4.2,4.3,0.01,-0.05,-0.05,0,0,0,4.1,0.081,17.7,1],
-[5.6,4.8,0,0.72,0,0,1,0,0.7,0.057,27.7,1],
-[6.3,5.7,0,1.34,0,0,1,0,1.6,0.03,4.7,1],
-[6.7,6.5,0.16,0.15,0.15,0,0,0,3.6,0.061,16,1],
-[7.1,6.8,0.14,0.17,0.14,0,0,0,3.1,0.115,13.8,1],
-[6.5,6.3,0.1,0.13,0.1,0,0,0,3.3,0.068,21.6,1],
-[6.1,5.2,0,0.77,0,0,1,0,0.7,0.048,9,1],
-[7.1,6.6,0,1.28,0,0,1,0,1.8,0.121,26.6,1],
-[7.2,6.3,0,1.55,0,0,1,0,1.4,0.085,37.6,1],
-[6.9,6.6,0.12,0.17,0.12,0,0,0,3.4,0.099,16.3,1],
-[6.3,6.3,0.03,-0.01,-0.01,0,0,0,4.1,0.029,7.1,1],
-[5.8,5.5,0.18,0.18,0.18,0,0,0,3.4,0.101,13.1,1],
-[6,5.8,0.15,0.14,0.14,0,0,0,3,0.086,18.1,1],
-[6.7,6.4,0.27,0.14,0.14,0,0,0,3.5,0.038,14.9,1],
-[6.9,6.4,0.26,0.29,0.26,0,0,0,3.2,0.079,13,1],
-[6,5.9,0.17,0.14,0.14,0,0,0,3.4,0.078,20.5,1],
-[6.4,5.5,0,1.22,0,0,1,0,1.1,0.024,19.9,1],
-[6.7,6.5,0.07,0.12,0.07,0,0,0,3.4,0.071,18.2,1],
-[4.6,4.5,0.07,0.06,0.06,0,0,0,3.8,0.077,21.3,1],
-[5.5,5.4,0.05,0.03,0.03,0,0,0,4,0.09,23.9,1],
-[6.6,6.2,0.28,0.29,0.28,0,0,0,3.7,0.016,4.2,1],
-[6,5.1,0,1.15,0,0,1,0,1.1,0.08,20.2,1],
-[5.7,4.8,0,1.21,0,0,1,0,1.4,0.146,17.9,1],
-[6.4,6,0.59,0.29,0.29,0,1,0,2.6,0.073,24.5,1],
-[6.5,6.3,0.14,0.12,0.12,0,0,0,3,0.033,11.6,1],
-[6.6,6,0,1.42,0,0,1,0,1.6,0.06,8.6,1],
-[5.6,4.7,0,0.72,0,0,1,0,0.7,0.07,14.4,1],
-[6.7,6.3,0.21,0.22,0.21,0,0,0,3.6,0.053,26.8,1],
-[7,6.6,0.2,0.26,0.2,0,0,0,2.8,0.036,13.3,1],
-[6.1,5.7,0.48,0.27,0.27,0,1,0,2.2,0.088,15.8,1],
-[6.8,6.4,0.11,0.22,0.11,0,0,0,3.2,0.033,6.3,1],
-[7,6.3,0,1.52,0,0,1,0,1.6,0.079,9.3,1],
-[6,6,-0.06,-0.01,-0.06,0,0,0,3.8,0.056,24.4,1],
-[4.9,5,-0.03,-0.01,-0.03,0,0,0,2.8,0.029,10.2,1],
-[6.4,6.4,-0.01,0.02,-0.01,0,0,0,3.5,0.128,28.2,1],
-[7,6.6,0.22,0.26,0.22,0,0,0,3.3,0.071,22.3,1],
-[7.1,6.8,0.16,0.19,0.16,0,0,0,3.7,0.082,13.6,1],
-[6.9,6.9,0.1,0.03,0.03,0,0,0,2.8,0.058,15.8,1],
-[6.7,6.3,0.18,0.25,0.18,0,0,0,3.6,0.079,19.1,1],
-[4.7,4.7,1.02,-0.02,-0.02,0,1,0,2.5,0.059,16.9,1],
-[6.3,6,0.15,0.17,0.15,0,0,0,3.8,0.093,22.2,1],
-[5.6,5.3,0.23,0.18,0.18,0,0,0,3.5,0.089,16.8,1],
-[6.9,6.5,0.29,0.22,0.22,0,0,0,3.5,0.093,12.5,1],
-[6.8,6.4,0.22,0.22,0.22,0,0,0,3.4,0.051,8.8,1],
-[6.2,5.3,0,0.78,0,0,1,0,0.7,0.065,19.5,1],
-[6,5.7,0.24,0.23,0.23,0,0,0,2.8,0.056,17.2,1],
-[4.2,3.4,0,0.56,0,0,1,0,0.7,0.103,21.8,1],
-[6.4,5.5,0,1.21,0,0,1,0,1.1,0.065,27.3,1],
-[6.3,5.8,0.15,0.27,0.15,0,0,0,3.3,0.046,8.9,1],
-[5.5,5.3,0.21,0.14,0.14,0,0,0,3.4,0.075,32.9,1],
-[6.7,6.3,0.88,0.29,0.29,0,1,0,2.6,0.083,11,1],
-[5.7,4.9,0,0.73,0,0,1,0,0.7,0.091,28.4,1],
-[6,5.7,0.2,0.19,0.19,0,0,0,3.6,0.065,20.8,1],
-[5.7,5.4,0.25,0.17,0.17,0,0,0,3.5,0.058,16.6,1],
-[5.2,5.1,0.9,0.08,0.08,0,1,0,2.3,0.117,21.1,1],
-[5.6,4.9,0,1.2,0,0,1,0,1.6,0.048,18.5,1],
-[6.9,6.7,1.2,0.15,0.15,0,1,0,2.4,0.021,7.5,1],
-[5.8,5,0,1.12,0,0,1,0,1.1,0.103,23.1,0],
-[4,4.3,0.84,-0.16,-0.15,0,1,0,2.6,0.022,3.4,0],
-[4.2,5.3,0,-0.42,-0.15,0,0,0,2.9,0.031,14.9,0],
-[5.2,5.2,0.03,-0.01,-0.01,0,0,0,3.8,0.087,16.9,0],
-[4.3,3.5,0,0.84,0,0,1,0,1.1,0.023,16.5,0],
-[4.2,4.1,0.06,0.04,0.04,0,0,1,4.2,0.043,19.8,0],
-[5.4,5.1,0,0.66,0,0,1,0,1.9,0.075,6.6,0],
-[3.8,3.9,-0.04,-0.06,-0.06,0,0,1,5.2,0.017,3,0],
-[3.1,3,0.06,0.07,0.06,0,0,1,5.5,0.072,17,0],
-[5.3,5.5,1.07,-0.11,-0.11,0,1,0,2.6,0.038,12.9,0],
-[5.1,5.2,0.03,-0.03,-0.03,0,0,1,4.5,0.043,7.6,0],
-[5,6.5,-0.07,-0.5,-0.15,0,0,1,4.9,0.064,13,0],
-[2,2,0.03,0.02,0.02,0,0,1,5.5,0.034,9.1,0],
-[7.2,6.4,0.02,0.36,0.02,1,0,0,4.1,0.072,10,0],
-[3.9,4,0.05,-0.03,-0.03,0,0,1,6,0.063,18.4,0],
-[6.2,5.4,0,1.33,0,0,1,0,1.4,0.124,20.2,0],
-[4.1,3.8,0,0.48,0,0,1,0,1.9,0.066,11.5,0],
-[5.4,5.1,0,0.95,0,0,1,0,1.8,0.098,12.9,0],
-[4.3,4.3,-0.01,-0,-0.01,0,0,0,3.6,0.043,9.2,0],
-[6.4,5.6,0,1.21,0,0,1,0,1.1,0.093,17.4,0],
-[7.2,7.3,-0.03,0,-0.03,0,0,0,2.7,0.072,19.9,0],
-[3,3.1,0.03,-0.03,-0.03,0,0,1,5,0.045,12.8,0],
-[4.6,5.4,-0.05,-0.15,-0.15,0,0,0,3.5,0.146,28.7,0],
-[4.2,4.2,0.01,0.01,0.01,0,0,0,3.4,0.056,14.3,0],
-[5.2,5.3,-0.09,-0.07,-0.09,0,0,1,4.5,0.105,17,0],
-[7.4,6.6,-0.05,0.57,-0.05,1,0,1,5.1,0.037,14.4,0],
-[2.8,2.8,-0.04,-0.04,-0.04,0,0,1,5.8,0.051,13.7,0],
-[4.2,4.1,0.03,-0.03,-0.03,0,0,1,4.3,0.089,18.7,0],
-[4,3.9,0.07,0.06,0.06,0,0,0,3,0.043,12.7,0],
-[2.5,2.5,0.04,0.04,0.04,0,0,1,6.1,0.038,5.5,0],
-[3.6,3.6,-0.19,-0.08,-0.15,0,0,0,3,0.047,13.8,0],
-[2.9,2.9,-0.04,-0.03,-0.04,0,0,1,4.6,0.118,25.9,0],
-[1.9,1.9,0.04,-0.02,-0.02,0,0,1,6.1,0.076,14.9,0],
-[4.6,4.6,-0.01,-0,-0.01,0,0,1,5.7,0.028,9.1,0],
-[3.4,3.4,0.33,0.01,0.01,0,1,0,2.2,0.039,10.8,0],
-[7.1,7,0.06,0.05,0.05,0,0,0,3.5,0.11,17.8,0],
-[7,6.1,0,1.5,0,0,1,0,1.4,0.107,20.8,0],
-[1.5,1.5,0.01,0.04,0.01,0,0,1,6.2,0.034,6.7,0],
-[5.8,5.7,0,0.04,0,0,0,0,3.6,0.043,19.8,0],
-[7.3,7.4,1.35,-0.04,-0.04,0,1,0,2.3,0.012,4.7,0],
-[3.4,3.4,-0.05,-0.01,-0.05,0,0,1,5.5,0.078,11.6,0],
-[4.3,4.2,0.74,0.05,0.05,0,1,0,2.3,0.03,8.1,0],
-[5.9,6.1,-0.12,-0.08,-0.12,0,0,0,3.1,0.014,5.1,0],
-[5.7,4.8,0,1.22,0,0,1,0,1.4,0.067,9.7,0],
-[4,3.9,0.04,-0.01,-0.01,0,0,1,4.5,0.039,26.5,0],
-[3.1,3.3,0,-0.06,-0.06,0,0,1,4.4,0.058,12,0],
-[3.8,3.7,0.1,0.02,0.02,0,0,0,3,0.078,52.7,0],
-[4.8,4.9,0.05,-0.06,-0.06,0,0,1,5.7,0.08,16.4,0],
-[4.1,4.1,-0.06,-0.01,-0.06,0,0,0,3.4,0.024,11.9,0],
-[1.3,1.3,-0,-0.03,-0.03,0,0,0,3.5,0.025,4.5,0],
-[2.3,2.3,0.01,-0.01,-0.01,0,0,1,4.5,0.045,9.9,0],
-[4.8,4.7,0,0.02,0,0,0,0,3.8,0.057,18.9,0],
-[6.1,6,-0.03,0.42,-0.03,1,0,0,3.1,0.036,21.1,0],
-[4.7,4.7,0.01,-0.02,-0.02,0,0,1,5.3,0.113,29.5,0],
-[3.4,3.5,-0.02,-0.03,-0.03,0,0,1,4.9,0.078,18.9,0],
-[4.4,4.4,0.98,-0,-0,0,1,0,2.5,0.048,24.4,0],
-[4.3,4.1,0.14,0.13,0.13,0,0,0,3.6,0.057,18.3,0],
-[4.3,4.2,-0.01,0.01,-0.01,0,0,0,3.4,0.032,11,0],
-[6.5,5.8,-0.03,0.34,-0.03,1,0,0,2.8,0.058,32.5,0],
-[2.3,2.3,0.04,-0.02,-0.02,0,0,1,6.1,0.042,14.7,0],
-[1.5,1.5,-0.08,0.02,-0.08,0,0,1,4.9,0.024,4.5,0],
-[6.3,6.5,-0.01,-0.09,-0.09,0,0,0,3.5,0.121,14.9,0],
-[5,5.3,0,-0.15,-0.15,0,1,0,2.1,0.085,15.9,0],
-[2.5,2.4,-0.03,0.06,-0.03,0,0,1,6.2,0.021,3.8,0],
-[6.6,5.8,0,1.41,0,0,1,0,1.4,0.028,8.7,0],
-[4.1,4,0.1,0.07,0.07,0,0,1,5,0.034,7.6,0],
-[5.3,5,-0.02,0.34,-0.02,1,0,0,3.5,0.017,5.6,0],
-[7.9,7.2,-0,0.38,-0,1,0,1,4.1,0.039,18.2,0],
-[3,3.1,-0.04,-0.05,-0.05,0,0,0,3.4,0.02,3.7,0],
-[5.1,5.2,-0.04,0.01,-0.04,0,0,1,4.2,0.03,5.6,0],
-[4.1,4.2,-0,-0.06,-0.06,0,0,1,5.1,0.086,16.1,0],
-[4.1,4,0.03,0,0,0,0,1,4.3,0.14,24.7,0],
-[4.1,4.2,-0.01,-0.05,-0.05,0,0,1,5.9,0.091,18.7,0],
-[6.5,6.2,1.03,0.16,0.16,0,1,0,2.6,0.066,29.9,0],
-[3.6,3.7,-0.02,-0.04,-0.04,0,0,1,5.1,0.012,6.1,0],
-[4.7,4.7,0.06,0.04,0.04,0,0,0,3.5,0.049,22.5,0],
-[5.7,5.5,0.02,0.06,0.02,0,0,0,3.7,0.069,21.9,0],
-[5.1,5.1,0.02,0.03,0.02,0,0,1,5,0.041,11,0],
-[6.4,6.4,0,0.02,0,0,0,0,3.5,0.026,4.3,0],
-[3.9,3.1,0,0.83,0,0,1,0,1.4,0.092,15.6,0],
-[2.8,2.6,0.01,0.06,0.01,0,0,1,4.8,0.059,20.1,0],
-[5.6,5,-0.04,0.23,-0.04,0,0,1,5.3,0.052,12.8,0],
-[5.6,4.7,0,1.18,0,0,1,0,1.4,0.008,2.7,0],
-[4.7,4.7,-0.02,-0.01,-0.02,0,0,1,5.5,0.018,8.9,0],
-[5.8,6.1,1.21,-0.12,-0.12,0,1,0,2.6,0.027,7.8,0],
-[7,6.9,1.44,0.06,0.06,0,1,0,2.4,0.046,3.6,0],
-[4,3.8,0.03,0.06,0.03,0,0,1,4.2,0.1,24.2,0],
-[5.4,4.5,0,1.03,0,0,1,0,1.1,0.138,17.8,0],
-[5.5,5.5,0.05,-0,-0,0,0,1,4.9,0.04,7.3,0],
-[5.8,5.7,-0.04,0.07,-0.04,0,0,1,4.2,0.064,22,0],
-[4.8,5.1,1.21,-0.13,-0.13,0,1,0,2.5,0.046,4,0],
-[5.1,5.1,0.04,-0,-0,0,0,1,4.3,0.017,2.8,0],
-[5.6,5.4,0.12,0.15,0.12,0,0,0,3.4,0.077,16.6,0],
-[4.5,4.3,0.15,0.09,0.09,0,0,0,3.6,0.047,15.5,0],
-[2.1,2.2,-0.02,-0.02,-0.02,0,0,1,5.8,0.019,3.7,0],
-[6.4,6.3,0.08,0.04,0.04,0,0,0,3.8,0.037,11.9,0],
-[4.5,4.4,-0,0.06,-0,0,0,0,3.6,0.057,13.4,0],
-[3.9,3.8,0.01,0.04,0.01,0,0,1,4.8,0.034,8.3,0],
-[2.5,2.5,0.01,-0.03,-0.03,0,0,1,5.2,0.066,22,0],
-[4.9,4.7,0,0.86,0,0,1,0,1.8,0.03,6.5,0],
-[5.3,4.7,-0.02,0.36,-0.02,1,0,1,5,0.045,19.9,0],
-[1.5,1.6,0.02,0.02,0.02,0,0,1,5.2,0.021,10,0],
-[3.8,3,0,0.53,0,0,1,0,0.7,0.052,15.5,0],
-[5.3,4.9,0,1.13,0,0,1,0,1.6,0.028,7.8,0],
-[6.9,6.1,0,1.47,0,0,1,0,1.4,0.026,18.9,0],
-[4.4,3.5,0,0.58,0,0,1,0,0.7,0.034,9.3,0],
-[4.2,4.3,0.45,-0.07,-0.07,0,1,0,2.6,0.02,7.4,0],
-[6.9,6.8,0.06,0.04,0.04,0,0,0,2.7,0.115,34.3,0],
-[3.9,3.8,0.09,0.04,0.04,0,0,1,4.7,0.015,4,0],
-[5.1,5.1,-0.03,0,-0.03,0,0,0,3.4,0.043,9,0],
-[4.8,5.4,0.01,-0,-0,0,0,1,5,0.018,4.4,0],
-[5.2,6.2,-0.04,-0.14,-0.14,0,0,1,4.7,0.025,8,0],
-[5.9,6,0.06,-0.01,-0.01,0,0,0,3.4,0.038,11.2,0],
-[6.5,6.3,0.1,0.09,0.09,0,0,0,3.6,0.024,4.3,0],
-[5.4,5.2,0.11,0.1,0.1,0,0,0,2.9,0.083,16.3,0],
-[3.6,3.9,-0.07,-0.13,-0.13,0,0,0,3.2,0.015,5,0],
-[5.8,5.9,-0.06,-0.06,-0.06,0,0,0,3,0.049,36.8,0],
-[4.9,4.8,0.5,0.01,0.01,0,1,0,2.6,0.011,3.6,0],
-[3.9,3.7,0.42,0.06,0.06,0,1,0,2.6,0.029,14,0],
-[1.7,1.6,0.01,0.04,0.01,0,0,1,5,0.013,5,0],
-[5.8,5.4,0.13,0.23,0.13,0,0,0,3.4,0.032,3.4,0],
-[7.3,6.7,0,1.56,0,0,1,0,1.6,0.061,11.5,0],
-[5.1,5.1,0.02,-0.02,-0.02,0,0,1,4.6,0.016,9,0],
-[5.4,5.7,-0.07,-0.1,-0.1,0,0,0,3.4,0.048,13.6,0],
-[2.1,2.2,-0.01,-0.05,-0.05,0,0,1,5.5,0.039,8.9,0],
-[4.4,4.3,0.03,0.05,0.03,0,0,1,6.2,0.084,16,0],
-[5.3,6.3,0.03,-0.15,-0.15,0,0,0,3.2,0.025,3.9,0],
-[5.7,5.6,0.06,0.03,0.03,0,0,0,3.8,0.015,2.3,0],
-[3.5,3.5,0.06,-0.04,-0.04,0,0,1,5.3,0.086,16.9,0],
-[6.3,5.6,0,0.41,0,1,0,1,4.6,0.02,6.5,0],
-[1.7,1.8,-0.02,-0.03,-0.03,0,0,1,5.6,0.063,11.7,0],
-[6,6.4,0.02,0.28,0.02,0,0,0,3.7,0.04,22.7,0],
-[6.7,6.6,0.69,0.05,0.05,0,1,0,2.2,0.088,17.8,0],
-[4.7,4.8,0.91,-0.05,-0.05,0,1,0,2.3,0.114,13.5,0],
-[3.5,3.5,-0.02,-0.02,-0.02,0,0,1,5.7,0.024,1.9,0],
-[1.4,1.4,0,-0.02,-0.02,0,0,1,5,0.036,6.4,0],
-[5.5,4.6,0,1.16,0,0,1,0,1.4,0.011,7.5,0],
-[5.8,5.8,0.03,0.04,0.03,0,0,0,3.7,0.139,14.6,0],
-[5.4,5.5,0.01,-0.01,-0.01,0,0,0,3.7,0.069,11,0],
-[3.5,2.7,0,0.49,0,0,1,0,0.7,0.04,11.3,0],
-[3.6,2.8,0,0.5,0,0,1,0,0.7,0.038,6.2,0],
-[2.7,2.8,0,-0.06,-0.06,0,0,1,4.2,0.061,8.5,0],
-[6.7,6.1,0,1.44,0,0,1,0,1.6,0.055,5.1,0],
-[5.2,4.6,0,0.98,0,0,1,0,1.8,0.041,4.9,0],
-[2.9,3.3,-0.17,-0.15,-0.15,0,0,0,3.3,0.038,4.3,0],
-[5.8,4.9,0,1.25,0,0,1,0,1.4,0.03,11.7,0],
-[6.2,6.2,1.18,0.02,0.02,0,1,0,2.4,0.023,10.5,0],
-[3.3,3.3,0.01,0.05,0.01,0,0,1,5.9,0.026,8.2,0],
-[5.5,6.2,0.01,-0.28,-0.15,0,0,1,4.5,0.072,29.5,0],
-[5,5,0.03,0.07,0.03,0,0,1,5.9,0.023,4.5,0],
-[1.4,1.4,0.03,-0.01,-0.01,0,0,1,6.1,0.071,25.9,0],
-[4.1,4.2,-0.13,-0.08,-0.13,0,0,0,3,0.011,4,0],
-[6.4,6.8,0.05,0.22,0.05,0,0,1,4.2,0.085,37.8,0],
-[6.2,6.1,0.07,-0.01,-0.01,0,0,0,3.8,0.049,14.5,0],
-[6.1,7.3,-0.04,-0.22,-0.15,0,0,1,4.1,0.06,26.7,0],
-[4.4,4.4,0.07,0.01,0.01,0,0,1,4.5,0.01,3.7,0],
-[4,3.9,0.01,0,0,0,0,1,5.9,0.072,22,0],
-[4.7,4.6,0.03,0.03,0.03,0,0,1,5.5,0.092,34,0],
-[4.1,4,0.03,0.03,0.03,0,0,1,4.9,0.078,20.6,0],
-[6.5,6.2,0.06,0.37,0.06,1,0,1,4.5,0.019,7.3,0],
-[2,1.8,0.01,0.08,0.01,0,0,1,5.3,0.038,6,0],
-[1.3,1.4,-0.02,-0.06,-0.06,0,0,1,5.4,0.151,25,0],
-[5.3,5.2,-0.03,0,-0.03,0,0,1,4.7,0.053,17.4,0],
-[6,5.9,0.05,0.09,0.05,0,0,0,3.7,0.037,10.6,0],
-[3.9,4,0.08,-0.01,-0.01,0,0,1,4.5,0.038,9.9,0],
-[2.6,2.4,0.01,0.08,0.01,0,0,1,5.8,0.056,9.9,0],
-[1.8,1.7,0.03,0.07,0.03,0,0,1,5.2,0.039,5.6,0],
-[4.2,4.2,0.03,-0.01,-0.01,0,0,1,6.2,0.049,33.1,0],
-[6.8,6.7,0.04,0.05,0.04,0,0,0,3.1,0.09,10.1,0],
-[2.5,2.4,-0.02,0.07,-0.02,0,0,1,5.2,0.048,9.8,0],
-[8,7.1,0,1.7,0,0,1,0,1.4,0.014,4.7,0],
-[3.9,3.9,-0.02,0.01,-0.02,0,0,1,5.1,0.017,7.2,0],
-[4.3,4.1,0.06,0.16,0.06,0,0,0,3,0.075,19.8,0],
-[7.1,6.4,0,1.53,0,0,1,0,1.6,0.011,4.8,0],
-[4.2,4.4,-0.01,-0.09,-0.09,0,0,0,3.8,0.069,36.3,0],
-[6.3,5.6,-0.04,0.3,-0.04,1,0,1,5.3,0.09,15.6,0],
-[4.8,4.5,0.2,0.2,0.2,0,0,0,3.2,0.042,12.4,0],
-[5.4,5.5,-0.05,0.01,-0.05,0,0,0,3.9,0.076,23.7,0],
-[4.5,4.6,-0.11,-0.04,-0.11,0,0,0,3.2,0.037,7,0],
-[5.3,4.4,0,0.68,0,0,1,0,0.7,0.06,12.5,0],
-[5.6,5.8,-0.09,-0.08,-0.09,0,0,0,2.7,0.04,14.5,0],
-[7.1,7,0.11,0.07,0.07,0,0,0,2.8,0.057,32.3,0],
-[3.8,3.5,0.16,0.14,0.14,0,0,0,2.9,0.056,22.5,0],
-[1.5,1.3,0.01,0.07,0.01,0,0,1,5.8,0.067,26,0],
-[3.5,3.6,-0.09,-0.02,-0.09,0,0,0,3.4,0.028,6.4,0],
-[6.3,6.1,0.19,0.14,0.14,0,0,0,3.7,0.039,18.7,0],
-[4.9,5,-0.03,-0.08,-0.08,0,0,0,2.8,0.063,10.6,0],
-[4.5,4.4,0.07,0.04,0.04,0,0,0,3.1,0.168,28.6,0],
-[3.4,2.6,0,0.48,0,0,1,0,0.7,0.08,11.5,0],
-[4.7,4.6,0,0.49,0,0,1,0,1.9,0.07,20.2,0],
-[2.3,2.2,-0.02,0.02,-0.02,0,0,1,5.6,0.031,14.9,0],
-[5,4.1,0,0.96,0,0,1,0,1.1,0.033,12.7,0],
-[3.1,3,-0.06,0.02,-0.06,0,0,1,6.2,0.104,22.4,0],
-[6.2,6.1,-0.04,0.37,-0.04,1,0,1,4.9,0.015,3.7,0],
-[7.6,7.5,0,0.79,0,0,1,0,1.9,0.048,8.5,0],
-[4,4.1,-0.05,-0.05,-0.05,0,0,0,3.4,0.04,9.2,0],
-[5.5,6,-0,-0.02,-0.02,0,0,1,4.2,0.044,31.5,0],
-[3.9,3.8,0.1,0.06,0.06,0,0,0,3.5,0.062,25,0],
-[6.2,6,0,1.09,0,0,1,0,1.8,0.049,7.9,0],
-[5.6,5.4,0,0.96,0,0,1,0,1.8,0.03,8.3,0],
-[4,4,0.01,0.03,0.01,0,0,1,6.2,0.034,11.7,0],
-[2,1.9,0,0.05,0,0,0,1,5.9,0.026,11.7,0],
-[5.7,5.7,-0.03,-0.03,-0.03,0,0,0,3.6,0.04,5.1,0],
-[3.9,3.9,0,-0,-0,0,0,1,4.9,0.013,3.6,0],
-[6.5,6.8,1.55,-0.16,-0.15,0,1,0,2.4,0.036,5.3,0],
-[6.6,6.6,1.23,-0.01,-0.01,0,1,0,2.6,0.013,1.9,0],
-[2.6,2.5,-0.01,0.05,-0.01,0,0,0,3.9,0.062,26.6,0],
-[4.4,4.4,0.08,0.05,0.05,0,0,0,2.8,0.031,10.9,0],
-[6.7,5.8,0,1.42,0,0,1,0,1.4,0.034,8.2,0],
-[3.3,3.1,0.03,0.08,0.03,0,0,1,5.6,0.046,18.8,0],
-[3.9,3.9,-0.02,-0.05,-0.05,0,0,1,5.7,0.058,6.4,0],
-[3.4,3.4,0,-0.01,-0.01,0,0,0,3.2,0.048,12.2,0],
-[6.8,6.1,-0.06,0.53,-0.06,1,0,1,5.1,0.036,9.6,0],
-[6.2,6.1,0.01,0.06,0.01,0,0,0,3.7,0.05,13.3,0],
-[4.5,4.6,-0.01,-0.08,-0.08,0,0,1,5.6,0.025,16.5,0],
-[6.6,6.5,0,0.01,0,0,1,0,2.1,0.059,17.4,0],
-[6.4,6.2,0,1.13,0,0,1,0,1.8,0.072,14,0],
-[4.2,4.2,-0.02,-0.03,-0.03,0,0,0,3.4,0.108,19.4,0],
-[4.9,5.4,0,-0.2,-0.15,0,1,0,2.1,0.025,7.4,0],
-[3.8,3.8,-0.03,-0.03,-0.03,0,0,0,3,0.067,22.7,0],
-[6.3,6.1,0.17,0.18,0.17,0,0,0,3.3,0.021,6.4,0],
-[5.7,5.5,0.97,0.07,0.07,0,1,0,2.6,0.071,25.8,0],
-[1.3,1.4,-0,-0.09,-0.09,0,0,1,4.8,0.045,11.3,0],
-[3.8,3.9,-0.01,-0.06,-0.06,0,0,0,3.8,0.075,16.8,0],
-[3.8,3.9,-0.08,-0.04,-0.08,0,0,0,3.2,0.062,13.6,0],
-[2.5,2.6,-0.03,-0.01,-0.03,0,0,1,6.1,0.021,5.9,0],
-[7.3,6.6,-0.01,0.33,-0.01,1,0,1,4.7,0.048,16,0],
-[1.9,1.8,0.02,0.07,0.02,0,0,1,5.1,0.049,9.5,0],
-[4.1,3.9,0.14,0.18,0.14,0,0,0,2.8,0.055,5.2,0],
-[5.7,5,-0.04,0.33,-0.04,1,0,1,4.6,0.015,2.8,0],
-[5.8,6,-0.02,-0.1,-0.1,0,0,0,3.4,0.046,15.6,0],
-[6.8,6.7,1.44,0.04,0.04,0,1,0,2.5,0.029,5.5,0],
-[3.6,3.9,-0.13,-0.1,-0.13,0,0,0,3.3,0.028,8.5,0],
-[2.6,2.7,0.05,-0.01,-0.01,0,0,1,5.8,0.029,4.2,0],
-[6.1,5.8,0.65,0.15,0.15,0,1,0,2.6,0.033,4.1,0],
-[6.5,6.3,0,1.13,0,0,1,0,1.8,0.036,8.3,0],
-[1.9,1.9,-0.01,0.06,-0.01,0,0,1,5.1,0.017,6.6,0],
-[4.7,5.1,0.95,-0.2,-0.15,0,1,0,2.6,0.059,15.3,0],
-[1.5,1.6,-0.11,-0.07,-0.11,0,0,1,4.3,0.092,34.5,0],
-[5.8,5.6,0.12,0.16,0.12,0,0,0,3.2,0.063,11.9,0],
-[2.6,2.6,-0.02,-0.04,-0.04,0,0,1,5.3,0.034,22.9,0],
-[5.8,5.6,0,0.64,0,0,1,0,1.9,0.081,18.6,0],
-[5,5.1,-0.04,-0.05,-0.05,0,0,0,3.3,0.027,11,0],
-[2.6,2.6,0.09,0.02,0.02,0,0,0,2.9,0.006,2.4,0],
-[7.4,7.4,1.38,-0.01,-0.01,0,1,0,2.3,0.142,28.9,0],
-[2.8,2.9,-0.03,-0.04,-0.04,0,0,1,6.2,0.093,17.5,0],
-[5.6,5.8,-0.16,-0.1,-0.15,0,0,0,3,0.096,16.8,0],
-[2.1,2.2,-0.05,-0.03,-0.05,0,0,1,5.5,0.022,12.7,0],
-[5.6,5.6,-0.16,-0.03,-0.15,0,0,0,3.3,0.023,6.6,0],
-[3.2,3.1,0.01,0.08,0.01,0,0,1,4.9,0.083,19.8,0],
-[3.8,3.7,-0.07,0.04,-0.07,0,0,1,5.9,0.054,16.2,0],
-[3.8,3.6,-0.01,0.04,-0.01,0,0,1,5.9,0.034,6.4,0],
-[3.8,3.6,0.09,0.09,0.09,0,0,0,3.2,0.03,29,0],
-[3.3,3.6,-0.14,-0.15,-0.15,0,0,0,3.2,0.023,7.5,0],
-[4.8,4.9,-0.04,-0.08,-0.08,0,0,1,4.5,0.047,10.9,0],
-[5.8,5.9,1.35,-0.03,-0.03,0,1,0,2.5,0.04,7.7,0],
-[3.2,3.2,-0.06,-0.02,-0.06,0,0,0,2.8,0.056,17.1,0],
-[5.7,5.7,-0.05,-0.05,-0.05,0,0,0,3.6,0.023,10.4,0],
-[6.1,6.3,-0.1,-0.1,-0.1,0,0,0,2.8,0.069,18.7,0],
-[6.6,6.5,0.04,0.07,0.04,0,0,0,3.2,0.027,6.5,0],
-[7.7,6.9,-0,0.61,-0,1,0,0,3.7,0.061,8.7,0],
-[4.7,4.5,0.12,0.13,0.12,0,0,0,3.3,0.065,23,0],
-[5.6,5.5,-0.03,0.04,-0.03,0,0,0,3.8,0.025,15.4,0],
-[4.9,4.7,0.05,0.09,0.05,0,0,0,2.8,0.094,13,0],
-[3.5,3.5,-0,-0.05,-0.05,0,0,1,5.1,0.035,7.2,0],
-[4.7,3.9,0,1,0,0,1,0,1.4,0.012,2.7,0],
-[5.6,6.3,0.05,-0.03,-0.03,0,0,0,3,0.041,6.4,0],
-[6.1,6.1,1.13,-0.02,-0.02,0,1,0,2.6,0.022,6.4,0],
-[1.8,1.8,-0.07,0.02,-0.07,0,0,1,6,0.051,16.5,0],
-[5.3,5.9,-0.07,0.13,-0.07,0,0,1,4.2,0.072,18.4,0],
-[2.8,2.7,0.02,0.04,0.02,0,0,1,6,0.022,6.8,0],
-[4.9,4.4,0,1.04,0,0,1,0,1.6,0.019,4.8,0],
-[2.9,3,-0.02,0.01,-0.02,0,0,1,6,0.035,9.7,0],
-[3.6,3.6,0,-0.01,-0.01,0,0,1,5.9,0.046,10.9,0],
-[4.8,4.5,0.45,0.17,0.17,0,1,0,2.6,0.036,18,0],
-[5.3,5.4,-0.07,-0.07,-0.07,0,0,0,3.3,0.015,8.9,0],
-[5.3,5.3,0,0.56,0,0,1,0,1.9,0.025,4,0],
-[5.3,5.2,-0,0.02,-0,0,0,1,4.4,0.021,6.9,0],
-[6.7,6.5,-0.04,0.09,-0.04,0,0,1,4.2,0.013,6.2,0],
-[5.9,5.3,0,1.24,0,0,1,0,1.6,0.062,15,0],
-[6.8,7.2,1.68,-0.17,-0.15,0,1,0,2.5,0.026,4.4,0],
-[7.3,6.7,-0.02,0.33,-0.02,1,0,1,4.2,0.056,24.2,0],
-[6.1,5.3,0,1.32,0,0,1,0,1.4,0.066,12.8,0],
-[4.7,4.5,0,0.82,0,0,1,0,1.8,0.023,4.9,0],
-[3.9,3.8,0.04,0.05,0.04,0,0,0,3.9,0.038,16.9,0],
-[6.3,6.1,0.03,0.49,0.03,1,0,1,4.8,0.041,7.1,0],
-[6.1,5.6,0,1.31,0,0,1,0,1.6,0.026,5.9,0],
-[5.7,4.8,0,0.73,0,0,1,0,0.7,0.011,3.4,0],
-[4.1,4,-0.01,-0.02,-0.02,0,0,1,4.2,0.066,14.7,0],
-[4.7,4.8,-0.05,-0.05,-0.05,0,0,1,4.5,0.009,3.2,0],
-[4.1,4.2,-0.09,-0.05,-0.09,0,0,1,5.2,0.056,6.3,0],
-[4,3.1,0,0.78,0,0,1,0,1.1,0.052,12.8,0],
-[3.8,4,-0.01,-0.08,-0.08,0,0,1,4.7,0.028,8.8,0],
-[1.4,1.3,-0.01,0.03,-0.01,0,0,1,4.9,0.104,15.2,0],
-[6.2,5.7,0,1.33,0,0,1,0,1.6,0.041,7.8,0],
-[1.5,1.7,-0.03,-0.01,-0.03,0,0,1,5,0.074,14.5,0],
-[5.8,5.9,-0.12,-0.07,-0.12,0,0,0,2.8,0.06,29.7,0],
-[1.9,2,-0.01,-0.03,-0.03,0,0,1,5.1,0.041,11.6,0],
-[3.5,3.6,-0.1,-0.03,-0.1,0,0,0,3.3,0.059,35.5,0],
-[4.8,6.5,-0.02,-0.55,-0.15,0,0,1,4.3,0.096,13.9,0],
-[5.5,5.3,0.17,0.09,0.09,0,0,0,2.8,0.048,10.5,0],
-[4.8,4,0,0.63,0,0,1,0,0.7,0.115,14.8,0],
-[1.6,1.5,0.11,0.07,0.07,0,0,0,2.9,0.042,18.8,0],
-[6.1,6,0.11,0.11,0.11,0,0,0,3.6,0.044,12,0],
-[7.4,7.2,0,1.32,0,0,1,0,1.8,0.059,20.2,0],
-[6,5.8,0,1.05,0,0,1,0,1.8,0.076,15.9,0],
-[3.2,3.2,0.08,-0.01,-0.01,0,0,1,5.3,0.2,25.6,0],
-[5.6,5.5,0.05,0.04,0.04,0,0,1,4.5,0.013,3.6,0],
-[4.1,4.2,-0.06,-0.08,-0.08,0,0,0,3.3,0.135,24.2,0],
-[5.1,4.3,0,0.99,0,0,1,0,1.1,0.03,7.4,0],
-[7.6,6.8,-0.01,0.65,-0.01,1,0,1,4.8,0.067,16.1,0],
-[2.9,2.9,-0.02,-0.03,-0.03,0,0,0,3,0.106,25.8,0],
-[4,4,0.07,-0.01,-0.01,0,0,1,5,0.024,18.5,0],
-[5.4,5.2,-0.05,0.05,-0.05,0,0,1,5.4,0.03,2.6,0],
-[4.4,4.5,-0.12,-0.05,-0.12,0,0,0,3.3,0.059,15.8,0],
-[4.8,4.8,-0.1,0.03,-0.1,0,0,1,4.1,0.035,15.5,0],
-[4,4,0.04,0.02,0.02,0,0,0,2.8,0.041,8.1,0],
-[1.8,1.6,0,0.08,0,0,0,1,4.7,0.156,11.9,0],
-[6.3,6.2,0.07,0.03,0.03,0,0,0,3.5,0.039,32.4,0],
-[4.5,4.2,0.13,0.2,0.13,0,0,0,3.5,0.05,17.5,0],
-[2.8,2.9,-0.06,-0.06,-0.06,0,0,1,6,0.066,45.4,0],
-[4.1,4.2,0.01,-0.04,-0.04,0,0,1,5.9,0.069,30.4,0],
-[1.3,1.4,-0.01,-0.06,-0.06,0,0,0,3.7,0.015,15.9,0],
-[5.2,5.2,0.02,0.01,0.01,0,0,0,3.4,0.026,13.6,0],
-[7.1,7.1,0.05,-0.03,-0.03,0,0,0,3.7,0.009,4.2,0],
-[6.2,5.6,-0.07,0.28,-0.07,0,0,1,4.2,0.052,15,0],
-[3.7,3.7,0,0.01,0,0,0,1,4.5,0.05,9,0],
-[3.2,3.2,-0.08,-0.03,-0.08,0,0,1,4.9,0.018,6.9,0],
-[1.5,1.5,0.05,0.02,0.02,0,0,0,3,0.102,23.9,0],
-[4.7,3.8,0,0.9,0,0,1,0,1.1,0.076,32.2,0],
-[5.3,4.4,0,1.02,0,0,1,0,1.1,0.115,12,0],
-[3.6,3.6,-0.09,-0.04,-0.09,0,0,0,3.4,0.07,17.1,0]
-];
+const MU = [0.4984,0.4998,0.5,0.5,0.4998,8.0603,1.0811,1.5805,2.2799,4.7275,1.4755,0.1235];
+const SD = [0.2918,0.2903,0.2902,0.2902,0.2904,1.315,1.9313,2.1049,2.6282,1.571,2.4219,0.2043];
+const BI = [0,1,2,3,4,5,6,7,8,9];
+const GI = [1,10,6,11,2,9,0,8,7];
+const AL = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
+const REF =
+'eghgegklydkk0ehgjefkkyclk0ehgoflkkxdkk0ehioeklkzbkk0ehiqelklydjj0eihlehklzckk0eihmeikkydkk0eihsekkkzbkk0eiilfmlkxcll0eiinekkkzckk0eiipemllycll0eijkenlkxdkk0ejjmfflkyckk0ejkoeillycll0ekjgeblkybll0ekjmegkkyckk0ekkwefkkzckk0ellpejklyckk0elnyejlkzbkk0emkeefklydkk0emmke6lkxbll0enlfeilkybll0enlwehljzall0enmeeelkxcll0eonfeilkydlk0eppfeelkxdll0essee4mkvbon0fhgogokkwekk0fhgsfmkkxekk0fhhxipkkvhkk0fhhyfgklyfjj0fihogmlkwell0fjiignkkxekk0fjiwfkkkyekj0fkhughklydkk0fkkufjlkxdkk0flkufjkkxdkk0fllwffklxfkk0fmlffolkwell0fmmpfllkwell0fmmufmmlvell0fnntfjlkxekk0fnoxgjlkwekk0fokqfokkwhlk0fomifgkkydkk0fpooehlkydll0gghkgmlkvhkk0gghohmklxfjj0ghhihrlkvglk0ghhmhpkkwgkk0ghhpgkklxfjj0ghixhnlkvhll0ghjkhnllwgkk0gihngpklxfkk0gihqhrkkwgkj0gkhwg8llwell0gkjlgclkwfll0gkjsimllugll0gkjyholkvhll0gkkxhlklwgkk0gklhgplkvhkk0gljsgllkwglk0glmuflklxfkk0gmkvgbklxgkk0gnlrggklwgkk0gnlvgjklwgkk0gqppgpllvgkl0hghmjrlkujkk0hiilijlkvgkk0hiirijkkvhkj0hiivjmklujkk0hjkihollvhkl0hjlthqlkwgkk0hkkihflluhll0hmkeihlltill0hmlfholkuhll0hmlshglluhll0honxhglkvgll0hqpehplkuhll0hqsnfamkpgnp0ieeslmjkvijj0ieetonhmukgg0iffslnjlukji0iggjkmklvjjj0iggpkqklvjjj0iggylmjlviii0ihirislkuill0ihixktkltkkk0iihtjslltkll0ikkkirlktill0iklriukkujkk0ilkxinkkukkk0illhiplktill0imkwkslktill0immljrlkujkk0innsjplksjmm0inokislktill0iomtjukktkkk0ionkiqlltjkk0ioopiqmlsjmm0irqwkimlrjmm0itsijxllqkmm0jeesnpjlulii0jeevmojluljj0jefvmnjmvkii0jgggkhlktjkk0jggsltklulij0jhhgkkklukjj0jhhhlqlkslkl0jiilkokkukkk0jkjijulktjlk0jkjqkpkktkkk0jllplqlkskll0jmlskplltkkk0jqpwjgmlqkmm0jqrqifmlnlmo0jrrukimlqkmm0jssjifmlnlmo0jsspifnlqknn0juumidolnjtu0juuujgmlmlut0keeipoimtmhh0kggqnpkktljj0kggtmnjlulji0khghmskltmkk0khgvnplkslkk1khhhmskltljj0kigrmpkktmkk0kiigmokltljj0kijgkskkuljj0kisfokkmlmkp0klkglvkktlkk0kllelulkskkk0klmnlwkltlkk0kmlvmsllslkk0knlsmwklslkk0knrxtqqsqlkl0kootqtopplmm0kopkqrlqpmlm0kpqeoopqnlmn0krqkkjmlqmmm0ksspieommlpp0ktwqiexmlmvx0kuste6rvqlso0kuuvgauvmlut0kuvhieqmlmvv0lf' +
+'fyookkslkk0lfghnxllrmkk0lfrjrmimqmil0lhgxlukktmkk0lhjplqlltlkk0lkjyoullrmkk0lkkvkmkktmkk0lkmumomlrmll0lljiopkkrmkk0llljnwklrmkk0lllvmtlksmlk0lmljkukksmkk0lmllmtllqnll0lnmenpllqmll0lnmxlmllsmll0lnntlplksmkk0loovkskksmkk0lqplkllltlkk0lrqvjeonnmoo0lrrejgomlnop0lssqkhpllmpq0lstjplqrplln0ltsve8twonto0luukhcrommuv0luumgcvylnvs0luvogauvmmut0lvvfuqtulmvv0lvvtgbvwlmvt0mffqopkltmjj0mggypxklrojj0mhpqvvqtqmjl0mjhmoskksnkk0mjixnqkltmjj0mjklnvlksmkk0mkkunpllqnll1mlmqmplkrnkl0mmmeonllrnkk0moornxllqnll0mopnsqqrnmmn0mpojlhmlqnmm0mpokljmlonnn0mposmlmlommn0mppiwtktoolm0mppmmlllqnll0mqpilllkrnll0mrrmpqopnnmn0mrrrjgnnnmoo0mttelporlnpo0muwukhzyknwy0neepswjlrpii0nffiqpkkrokk0nfforsjmsoii0nffqrrjksojj0nfgkpwllrnkk0nhhxpvlkqnkl0nlnvxujtpnlm0nlqfwurtpokm0nooxollkqnll0nrqvokllpnll0nrsfpnpqkonp0nrtvrrsojnpq0nssomiplkopq0nstgonprknno0ntsjlipmknqq0nttfpooqommm0nutkfauxnpuo0nuwsjgyyknwx0nvvhiexxknwu0nvwroknlkowy0nvxrmjAzkowA0nwvrpkmkknwu1offksnkkrokk0ogfgqrilsnii0ogfkrskkqokk0ohhuqokkrokk0oihhoqkkrokk0oipsrnlkkplo0ojinrwklqokk0okhxrtlkppll0olklqxlkppkk0omlnnxllppll0onqsvvprookm0oppkuwkrooll0oqpuomkkrnkk0oqqqmlllqoll0orsytsprlpmn0ossulknmnonn0osttssrrjonp0ouugrnkmjowu0ouuwhcwxlovs0ovuhicvxlovs0owxgkgyykowy0pefrurjlrqii0pffttrklqqjj0pggfswklrqjj0pgghqpkkqpkk0pggisujlrqii0pggsrnklrpjk0pggxqwklrpjk0pgherxklqpjj0pghkptklrpjj0phgotqkkrpjj0pikkrxklqpkk0pkjxppkksokj0pmnxqnllqpkk0pootowmlopmm0pooxpomlopmm0ppowpxllopll0pqqyspnompmm0prqqpmlkqoll0psspomnllqnn0pstysuppnolm0pvwftolmipyy0pvwglgyykpwx0pvxlmiAljqwA0qeeptvinsohh0qfeyuwjlqqjj0qffrvrjmqqih0qggjqmllqpkk1qggjqpkkrpkk0qggkttkkrqjj0qggorskkqpkk0qhittwkkpqkk0qhivuvkkpqkk0qjjfrulkppll0qmmlrxlkpqll0qnoetxlkpqkk0qolgrskkpqkk0qooxqwkkpqkk0qposqqnllrnn0qpptoknllqoo0qqqgqnlkoqll0qrrynlnlmqnn0qsslqnmloolm0qtuhuusuhqpr0qtuktosthpqq0quqxhbvzlqvp1qvvstqlliqyv0qwuijexykqws0qwvjjfyyjqxv0qwwqkgyzjrxw0qwwymiAAiryw1qwwyqkoljqxz1qwxmolBAiryB0rfenuxjlqrji0rfqyvqkllqjn0rghr' +
+'svkkqrjj0rhgjtwllpqlk0rhhguwkkprkk0riiwsvlkorll1rkjwsolkorll0rnmusxllnrll0rnnlrqlkprkk0ropnutoplqmn0rpomupmlnrlm0rpqlywsuhrmo0rqpkqolkqplk0rqqtplomkroo0rrqqomnllrnn0rsskpmmllqnn0rstotpqshrpq0rstyokpojrqr0rsumvusshroq0ruslhcwzlrvp0rvvejhzziryw0rwvvkfxzkqwt0rwxiokBziryB0rwxsliAAiryy0rwyjrmCBiryC0rxykolBBiqyB0seerxtjmpsii0sfehvwimqrih0sfevvvklpsjj0sffpwxkkpsjj0sihhvtklprjk0sjjhtwlknsll0snphyxlsmskl0soqpwsnpnrkl0souwuplkisms0sppqrnnllrnn0srrormnlkroo0srtmyxtrgrpr0sssvrmpmisqq1stskqmmknqmm0sttgxxsufsqq0stuguusthrpr0svteicwzlrvp0svvkkgyAjsxt0svvxkgyAjsxt0swuejfyzjrxt0swvltnmliryw0swwtokBBhszx0swxonjAzjqxA0sxwxwrnkhszx0tffuwvjlpsii0tffvxxjlotii0tggivrjlqrjj0tkjhxsllnsll0tkkqvumlmtll1tkkxtwkkprkk0tlnmtxllntkk0tqtoyvrtirmo0tssrsnpmisqq1tsswsopnhtpq1tssxrnonhtpp1tttwqmqnisqr1tttxrnomispq1ttvjspnlhrou0tvtxiexAktwp0tvuplizBityu0twvpnkBBhtzx0twwlmkBBhtzx0twwltonkhtzx0twwonjAAisyz1twxjqlCAisyC0twxvojAAisyB0twyiqmClitzD0txxiqmCChtzA0txxurmDChtzC0txyyqlCmhszC0uggjyxklotjj0uggxxwlkntkk0uhuixtinhsjr0uikywsllntll0ummjvslkoskk0umnhwxlkmull1uqqvtqomhtoo1urqptpmlltmm0urrwuromgupp1ussltqoqhtpo0utupwtrtgspq0utuswussgtpr0uwuylhzAisyt0uwwiplCChtzA0uwygtoElhtzE0uwyproDCguAD0uwywrmuohuAD1uxwqplBCguAy0uxxjqmCCgtAA1uxxoolBBhszA0uxyjtpEDguAD0veegywimouhh0vepvyujmitjo0vhhxxvklotjj0vhhyxwlkmvkl1vhrpyuklgvkp0vjiwwwkkoukk0vjjyxwklnukk0vnvmyuklgtkt0vpopwwlkmull0vrrgtqnmhuoo0vrrmvqomgupp0vssgvromgupp0vstttxpnhtqq1vttfyutueurr0vtuqsnqnhtrr1vxxpqmCCguAB1vxxvroDDguAB0vxyewrokguAD0vxykuqFFguBE0vxyruqFlfuBF0vxyttoEDguAD0vxywupFDguBE0vywusmCDgvBy0vyynvqFEgvBF0vyynyuurfuBF0woltxwkkmwkk1wpnsvrmmlvmm0wpouwtnmiwnn1wqpxwvlklwll0wqumywllexmv0wrqkvxomfvop1wrqkxumkkvmm0wrqrvsnmivno1wrqsvrnmhwno1wrrsvtllmvll0wsrwuvnqjvom0wssevqnmiunn0wttntoqpgwqr1wttpvrpnfwqq1wtvkwsnmfwqw0wutyroqtgvrp0wuuvutrtevrq0wwstlizDivyq1wwswniADiwzq1wwtqmizDiwyq1wwuykgyBjuxq0wwvvnkBChvzu1wxvwnkBChvAu0wxxtsoDDgwBB0wywqyumkfvBz0wyxfwqqmfwBA0wyyfwr' +
+'qkfvBF0wyyjwsGFfwCG0wyykwtolfvBE0wyynxtrlewCG0xhhjyxjlnwjj0xoukyxklexlu0xpolywlkkxll0xporyunlixnn1xqqfxsnmgxoo0xqqlxsnlhwno1xqqwxumlkwll0xqqxxwmkjxmm0xrqfwtmmjxmm0xrreyvomexpp0xrriwrnmgxoo0xrrowsonfxpp1xrrwwsnmgxoo1xrrxxtmljwmm0xspmxxoqfxpo0xsrpyxmmhxnn1xssrvronfwpp1xssyxtomexpp1xstmwrpmfwpq1xsttxtolgxno1xttkvrqnfwqq1xttvvqpofxqq1xtueuqqpfwrs1xtulwrqofxqr1xtuxwspnfwrr1xuteqqpslxpm0xuuwxwtuewqs0xuvusoqpgwru1xuwwvprofwty1xwtnokBEhxzq1xxttqkBEhyAq1xxuhnkBEhyAq0xxvhplCDgxAv1xxvqpmCEgwAv0xxvtqlCDgwAv1xxwlqnDDfvBz0xxxurmvshxAB0xxxvupEEeyCA1xxyxvqFEexCF1xyxisoDDfwBz0xyxsrnDDgwBB1xyxsxtplexCA1xyxwsoDEfwBz1xyygwrrmfwCD1xyytxsGEexCG0yqqqxwlkkxll0ysrvxtoneypp1ysswxtnmgyoo1yssxxtpneypq0ystyxtmlfxmr0ystyyuomeyop1ytpgutqtiAqn0ytpovtqtgBro0ytqgsrpskzpm0ytqlyxqteEqo0ytqrutorjAom0ytqtvtrufBrp0ytquwwptgBqn0ytrmvwrufCro0ytryvxptiCpm0ytsnywqtfEqn0yttrxuqsdArp0yttryxqtcCqo0ytuvvrqofyrs1yuqiywrucFro0yutmvwrudyrp0yutuwrqneyrr1yuuyxuttdyts0yxugpkBEhyAq0yxulplCFgyAr0yywjtpFGezCw0yyxmwrGGdzDB0yyyoxsutdADC0yyypwtHFeyDG0yyyryxqldzDI0yyyuyxnkcAEE0yyyvupEEfyCC1yyyxxvqlexCH0';
 
-function slope(ys: number[]): number {
-  const n = ys.length;
-  const ly = ys.map((d) => Math.log(Math.max(1, d)));
-  const mx = (n - 1) / 2;
-  const my = ly.reduce((a, b) => a + b, 0) / n;
+const REFS: { v: number[]; bo: number }[] = [];
+for (let i = 0; i + 13 <= REF.length; i += 13) {
+  const v: number[] = [];
+  for (let j = 0; j < 12; j++) v.push(AL.indexOf(REF[i + j]));
+  REFS.push({ v, bo: REF[i + 12] === '1' ? 1 : 0 });
+}
+const mean = (a: number[]) => a.reduce((s, x) => s + x, 0) / a.length;
+const med = (a: number[]) => { const s = [...a].sort((x, y) => x - y); return s[Math.floor(s.length / 2)]; };
+
+function rawFeats(g: any): any {
+  const d: number[] = g.daily_visits, n = d.length;
+  const f3 = mean(d.slice(0, 3)), l3 = mean(d.slice(n - 3));
+  const f7 = mean(d.slice(0, 7)), l7 = mean(d.slice(n - 7));
+  const all = mean(d), last = d[n - 1], mx = Math.max(...d), md = med(d);
+  const ld = d.map((v: number) => Math.log(v + 1));
+  let sx = 0, sy = 0;
+  for (let i = 0; i < n; i++) { sx += i; sy += ld[i]; }
+  const xm = sx / n, ym = sy / n;
   let num = 0, den = 0;
-  for (let i = 0; i < n; i++) { num += (i - mx) * (ly[i] - my); den += (i - mx) * (i - mx); }
-  return den > 0 ? num / den : 0;
+  for (let i = 0; i < n; i++) { num += (i - xm) * (ld[i] - ym); den += (i - xm) * (i - xm); }
+  const slope = den ? num / den : 0;
+  const favShare = g.visits > 0 ? g.favorites / g.visits : 0;
+  const r = Math.exp(Math.max(-0.05, Math.min(0.15, slope)));
+  let proj = g.visits, term = l3;
+  for (let k = 0; k < 30; k++) { proj += term; term *= r; }
+  const g3 = Math.log((l3 + 1) / (f3 + 1));
+  return {
+    id: g.id, logV: Math.log(g.visits + 1), logD: Math.log(all + 1), logLast: Math.log(last + 1),
+    g3, g7: Math.log((l7 + 1) / (f7 + 1)), slope,
+    spike: Math.log((mx + 1) / (md + 1)), favShare,
+    gap: Math.log(Math.max(1, 100000 - g.visits)) - Math.log(Math.max(1, proj - g.visits)),
+  };
 }
-
-function feats(g: any): number[] {
-  const dv: number[] = g.daily_visits;
-  const v: number = g.visits;
-  const n = dv.length, h = Math.floor(n / 2);
-  const es = slope(dv.slice(0, h)), ls = slope(dv.slice(h));
-  const l3 = (dv[n - 3] + dv[n - 2] + dv[n - 1]) / 3;
-  const l7 = dv.slice(-7).reduce((a, b) => a + b, 0) / 7;
-  const med = [...dv].sort((a, b) => a - b)[Math.floor(n / 2)];
-  const nz = dv.slice(0, 7).filter((d) => d === 0).length;
-  const launch = (g.days_since_release < 14 || nz >= 3) ? 1 : 0;
-  const gs = Math.min(Math.max(es, -0.15), 0.3), gl = Math.min(Math.max(ls, -0.15), 0.3);
-  const gsust = Math.min(gs, gl);
-  const spike = (ls >= 0.3 && launch === 0) ? 1 : 0;
-  const ageOld = g.days_since_release >= 60 ? 1 : 0;
-  return [Math.log(l3 + 1), Math.log(l7 + 1), es, ls, gsust, spike, launch, ageOld,
-    Math.log(g.days_since_release + 1), g.favorites / Math.max(1, v), g.avg_session_min];
-}
-
-function knnScore(x: number[]): number {
-  const xs = x.map((v, i) => (v - MU[i]) / SD[i]);
-  // deterministic top-35 by (distance, index); sharper weights (revision after
-  // grade-local: LOWO 0.624 -> 0.632, p01 0.0 -> 0.235)
-  const best: { d: number; i: number }[] = [];
-  for (let i = 0; i < REF.length; i++) {
-    const r = REF[i];
+const UNI = ['p_logLast', 'p_g3', 'p_slope', 'p_favShare', 'p_logD', 'logV', 'g7', 'spike', 'gap', 'logLast', 'g3', 'slope'];
+function vote(q: number[], view: number[]): number {
+  const ds: [number, number][] = [];
+  for (const r of REFS) {
     let d = 0;
-    for (let j = 0; j < 11; j++) { const z = (r[j] - MU[j]) / SD[j] - xs[j]; d += z * z; }
-    if (best.length < 35) { best.push({ d, i }); best.sort((a, b) => a.d - b.d || a.i - b.i); }
-    else if (d < best[34].d || (d === best[34].d && i < best[34].i)) {
-      best[34] = { d, i }; best.sort((a, b) => a.d - b.d || a.i - b.i);
-    }
+    for (const j of view) { const z = q[j] - r.v[j]; d += z * z; }
+    ds.push([Math.sqrt(d) / 6, r.bo]);
   }
-  let num = 0, den = 0;
-  for (const b of best) {
-    const w = 1 / (Math.sqrt(b.d) + 0.25);
-    num += w * REF[b.i][11]; den += w;
-  }
-  return den > 0 ? num / den : 0;
+  ds.sort((a, b) => a[0] - b[0]);
+  let vn = 0, vd = 0;
+  for (let i = 0; i < Math.min(25, ds.length); i++) { const w = 1 / (ds[i][0] + 0.25); vn += w * ds[i][1]; vd += w; }
+  return vd ? vn / vd : 0;
 }
-
-function main(): void {
-  let inPath = process.argv[2] || "";
-  if (!inPath) {
-    // Mount points arrive as env vars on the process driver (MAKEFUN_INPUT_DIR /
-    // MAKEFUN_OUTPUT_DIR) and as literal /input / /output in the container.
-    const dir = process.env.MAKEFUN_INPUT_DIR
-      || (fs.existsSync("/input") ? "/input" : "examples/input");
-    const files = fs.readdirSync(dir).filter((f) => f.endsWith(".in"));
-    if (files.length === 0) { process.stdout.write(""); return; }
-    inPath = dir + "/" + files[0];
+const rankNorm = (a: number[]) => {
+  const idx = a.map((_, i) => i).sort((x, y) => a[y] - a[x]);
+  const out = new Array(a.length);
+  idx.forEach((v, rank) => { out[v] = 1 - rank / Math.max(1, a.length - 1); });
+  return out;
+};
+function solve(snap: any): string[] {
+  const games: any[] = snap.games;
+  const ratios = games.map((g: any) => { const d = g.daily_visits, n = d.length; return mean(d.slice(n - 3)) / (mean(d.slice(0, 3)) + 1e-9); });
+  const platMed = med(ratios);
+  if (platMed < 0.91) return [];
+  const cap = platMed < 1.06 ? 3 : platMed < 1.3 ? 6 : 10;
+  const rows = games.filter((g: any) => g.visits < 25000).map(rawFeats);
+  if (!rows.length) return [];
+  for (const k of ['logLast', 'g3', 'slope', 'favShare', 'logD']) {
+    const arr = rows.map((r: any) => r[k]);
+    for (const r of rows) { let c = 0; for (const x of arr) if (x < r[k]) c++; r['p_' + k] = c / Math.max(1, arr.length - 1); }
   }
-  const snap = JSON.parse(fs.readFileSync(inPath, "utf8"));
-  const id = inPath.split("/").pop()!.replace(/\.in$/, "");
-  let outPath = process.argv[3] || "";
-  if (!outPath) {
-    const outDir = process.env.MAKEFUN_OUTPUT_DIR
-      || (fs.existsSync("/output") ? "/output" : "examples/output");
-    fs.mkdirSync(outDir, { recursive: true });
-    outPath = outDir + "/" + id + ".out";
-  }
-  // platform median growth -> week kind
-  const gr: number[] = [];
-  for (const g of snap.games) {
-    const dv: number[] = g.daily_visits;
-    const first = dv[0] + dv[1] + dv[2];
-    if (first > 0) gr.push((dv[dv.length - 3] + dv[dv.length - 2] + dv[dv.length - 1]) / first);
-  }
-  gr.sort((a, b) => a - b);
-  const pm = gr.length ? gr[Math.floor(gr.length / 2)] : 1;
-  let ranked: string[] = [];
-  if (pm >= 0.85) {
-    const cap = pm < 1.0 ? 3 : pm < 1.2 ? 5 : 10;
-    const scored: { id: string; p: number }[] = [];
-    for (const g of snap.games) {
-      if (g.visits >= 25000) continue;
-      scored.push({ id: g.id, p: knnScore(feats(g)) });
-    }
-    scored.sort((a, b) => b.p - a.p || (a.id < b.id ? -1 : 1));
-    ranked = scored.filter((s) => s.p >= 0.08).slice(0, cap).map((s) => s.id);
-  }
-  fs.writeFileSync(outPath, JSON.stringify({ ranked }));
+  const Q = rows.map((r: any) => UNI.map((k, j) => Math.max(0, Math.min(48, Math.round(((r[k] - MU[j]) / SD[j]) * 6) + 24))));
+  const a = rankNorm(Q.map((q: number[]) => vote(q, BI)));
+  const b = rankNorm(Q.map((q: number[]) => vote(q, GI)));
+  const s = Q.map((_, i) => 0.5 * a[i] + 0.5 * b[i]);
+  const order = rows.map((r: any, i: number) => [s[i], r.id] as [number, string]).sort((x, y) => y[0] - x[0]);
+  return order.slice(0, cap).map(([, id]) => id);
 }
-main();
+const inDir = process.env.MAKEFUN_INPUT_DIR || '/input';
+const outDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
+let files: string[] = [];
+try { files = readdirSync(inDir).filter((f: string) => f.endsWith('.in')); } catch { files = []; }
+for (const f of files) {
+  const snap = JSON.parse(readFileSync(join(inDir, f), 'utf8'));
+  const ranked = solve(snap);
+  try { mkdirSync(outDir, { recursive: true }); } catch { /* already there */ }
+  writeFileSync(join(outDir, f.replace(/\.in$/, '.out')), JSON.stringify({ ranked }));
+}
